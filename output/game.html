@@ -1,0 +1,1033 @@
+<!DOCTYPE html>
+<!--
+  Below the Bellstone (task 004, round 1)
+  Built from output/design_doc.md, output/story.md and the clarifications in output/qa_report.md.
+
+  Assumptions:
+  1. Text y-coordinates in the design doc are treated as the canvas default (alphabetic)
+     baseline. "Centered" means textAlign = "center" at x = 400.
+  2. (QA note 2) [WIN SCREEN TEXT] wraps at 600 px with a 48 px line height. Line 1 sits at
+     y = 220 and line 2 at y = 268. Line 2's descenders end at about y = 278, which is well
+     clear of the time line at y = 320 (20 px text, top at about y = 305).
+  3. (QA note 3) [HP LABEL] "Health" is drawn at 12 px, white, left-aligned at x = 16 with
+     its baseline at y = 13, so it fits within y = 0-16, above the bar at y = 16.
+  4. (QA note 4) Lose -> Enter -> Title resets the play-time timer, the same as Win -> Enter.
+     Starting a new game from the Title also starts the timer at 0:00.
+  5. Distance thresholds: "within X px" means distance <= X and "more than X px" means
+     distance > X. The Archer retreats when the distance is < 128 px and stands still from
+     128 to 256 px. The Brute starts its Windup at <= 128 px.
+  6. Archer fire timer: the first shot comes 1000 ms after its first engagement. While the
+     Archer is Idle, the remaining time is paused (kept), and it counts down again from
+     that value when the Archer re-engages. After each shot the timer is set to 2000 ms.
+  7. The play-time timer only runs during active gameplay. It does not run on intro screens,
+     while paused, during the 1500 ms level-complete overlay, or on the win and lose screens.
+     It keeps counting across retries (the doc says "summed across all levels and retries").
+  8. The attack hitbox is recalculated every step of its 100 ms active window from the
+     player's current position and facing. Each enemy can be hit at most once per swing.
+  9. Knockback moves an enemy 16 px away from the player's center, in 4 px sub-steps with
+     wall collision. If the two centers are exactly equal, it pushes in the player's facing
+     direction.
+  10. The Brute's charge ends early if its movement is blocked by a wall on either axis. It
+      does not stop on contact with the player. Walk changes to Idle when the player is more
+      than 256 px away. Knockback during Recovery does not change the Recovery timer.
+  11. Contact damage: if several enemies touch the player on the same step, the first one in
+      spawn order deals damage, and the resulting invulnerability blocks the rest.
+  12. A potion is picked up when the player's hitbox overlaps the potion circle (radius 8 px)
+      and the player's HP is below 100.
+  13. Projectiles spawn at the Archer's center. A projectile hits a wall when its circle
+      overlaps a wall tile, and it hits the player when its circle overlaps the player's
+      hitbox.
+  14. The level-complete overlay covers only the map area (y = 56-600), so the HUD stays
+      visible. Esc (pause) only works during active gameplay, not during this overlay.
+  15. A white damage flash (100 ms) takes priority over the Brute's yellow windup flash.
+      The windup flash starts on yellow and then alternates every 100 ms.
+  16. Player invulnerability flash: the player is hidden during every odd 100 ms interval
+      of the 800 ms window (100-200 ms, 300-400 ms, and so on).
+  17. The simulation uses a fixed timestep of 5 ms (200 updates per second). Every timing in
+      the doc is a multiple of 5 ms, so cooldowns and timers end exactly on time. Catch-up is capped at 250 ms
+      per frame (for example after switching browser tabs).
+  18. Enemy names ("Mire Blob", "Bone Archer", "Bellguard Brute") are stored in CONFIG for
+      reference. As story.md notes, the design doc never draws them on screen.
+  19. If no movement key is held, facing keeps its last value. If several are held, facing is
+      the direction of the most recently pressed key that is still held. Pressing opposite
+      keys together cancels movement on that axis.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Below the Bellstone</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #000000; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #000000; outline: none; }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="600" tabindex="0"></canvas>
+<script>
+"use strict";
+
+/* =====================================================================
+ * CONFIG: every number below comes from output/design_doc.md.
+ * Units: px, px per second (px/s), milliseconds (ms).
+ * ===================================================================== */
+const CONFIG = {
+  // Section 1: technical frame
+  canvasWidth: 800,
+  canvasHeight: 600,
+  tileSize: 32,
+  cols: 25,
+  rows: 17,
+  mapOffsetY: 56,          // map drawn at canvas y = 56, HUD is the top 56 px
+  hudHeight: 56,
+  timestepMs: 5,           // fixed simulation step, 200 Hz (assumption 17)
+  maxFrameCatchUpMs: 250,
+
+  // Section 3: player
+  player: {
+    maxHp: 100,
+    startHp: 100,
+    speed: 150,            // px/s, diagonal normalized
+    size: 24,              // 24 x 24 hitbox
+    attackDamage: 25,
+    attackCooldownMs: 400,
+    attackSize: 36,        // 36 x 36 attack hitbox
+    attackActiveMs: 100,
+    knockbackPx: 16,
+    invulnMs: 800,
+    invulnFlashMs: 100,
+    color: "#3a7bd5",
+    facingMarkSize: 6,
+    facingMarkColor: "#ffffff",
+    attackColor: "rgba(255,255,255,0.5)"
+  },
+
+  // Section 3: health potion
+  potion: {
+    heal: 30,
+    radius: 8,
+    color: "#e03c3c"
+  },
+
+  // Section 4: all enemies
+  enemyHitFlashMs: 100,
+
+  // Section 4.1: Slime
+  slime: {
+    name: "Mire Blob",
+    hp: 30,
+    speed: 60,
+    contactDamage: 10,
+    size: 24,
+    detectRadius: 192,
+    loseInterestRadius: 288,
+    color: "#4caf50"
+  },
+
+  // Section 4.2: Archer
+  archer: {
+    name: "Bone Archer",
+    hp: 20,
+    speed: 40,
+    contactDamage: 5,
+    projectileDamage: 15,
+    size: 22,
+    detectRadius: 256,
+    retreatRadius: 128,
+    fireIntervalMs: 2000,
+    firstShotDelayMs: 1000,
+    projectileSpeed: 200,
+    projectileRadius: 5,
+    projectileLifeMs: 3000,
+    color: "#9c27b0",
+    projectileColor: "#ff9800"
+  },
+
+  // Section 4.3: Brute
+  brute: {
+    name: "Bellguard Brute",
+    hp: 80,
+    walkSpeed: 45,
+    chargeSpeed: 240,
+    contactDamage: 25,
+    size: 28,
+    detectRadius: 256,
+    chargeTriggerRadius: 128,
+    windupMs: 600,
+    chargeMaxMs: 700,
+    recoveryMs: 1000,
+    windupFlashMs: 100,
+    color: "#8b1e1e",
+    windupColor: "#ffeb3b"
+  },
+
+  // Section 5: tiles and exit
+  wallColor: "#3b3b3b",
+  floorColor: "#1e1e1e",
+  exit: {
+    lockedColor: "#666666",
+    lockedInnerColor: "#333333",
+    lockedInnerSize: 16,
+    openColor: "#00e676",
+    openMessageMs: 2000
+  },
+
+  // Section 6: level complete overlay duration
+  levelCompleteMs: 1500,
+
+  // Section 8: screens and UI
+  ui: {
+    background: "#000000",
+    text: "#ffffff",
+    dimText: "#aaaaaa",
+    titleBlinkMs: 500,
+    hudBackground: "#111111",
+    hpBar: { x: 16, y: 16, w: 200, h: 24, back: "#550000", fill: "#e03c3c", border: "#ffffff" },
+    hpLabelFontPx: 12,     // assumption 3
+    hpLabelY: 13,          // assumption 3
+    levelX: 260, levelY: 34,
+    enemiesX: 420, enemiesY: 34,
+    exitStatusX: 784, exitStatusY: 34,
+    exitLockedColor: "#888888",
+    exitOpenColor: "#00e676",
+    exitMsgColor: "#ffeb3b",
+    exitMsgY: 100,
+    overlay: "rgba(0,0,0,0.6)",
+    introWrapWidth: 600,
+    introLineHeight: 26,
+    introMaxLines: 6,
+    winWrapWidth: 600,
+    winLineHeight: 48,     // assumption 2
+    winColor: "#00e676",
+    loseColor: "#e03c3c",
+    completeColor: "#00e676"
+  }
+};
+
+/* =====================================================================
+ * TEXT: exact strings from output/story.md, section 4.
+ * ===================================================================== */
+const TEXT = {
+  GAME_TITLE: "Below the Bellstone",
+  TITLE_SUBTITLE: "Clear three chambers beneath the silent bell",
+  TITLE_START_PROMPT: "Press Enter to begin",
+  CONTROLS_HINT_TEXT: "WASD or Arrow keys to move, Space to attack, Esc to pause",
+  LEVEL_LABEL: "Chamber",
+  LEVEL_INTRO_TEXT: [
+    "The cellar under the chapel stinks of mud. Mire Blobs ooze in the dark and a Bone Archer watches from the hall. The door below stays warded until every creature falls.",
+    "Deeper down, the old cisterns twist into narrow doorways. More blobs gather here, and two archers guard separate rooms. Fight them one at a time if you can, and keep moving when bolts fly.",
+    "The Bell Hall. Two Bellguard Brutes stomp among the archers. When a Brute flashes yellow, it is about to charge, so step aside, then strike while it recovers. The last door waits beyond them."
+  ],
+  CONTINUE_PROMPT: "Press Enter to descend",
+  HP_LABEL: "Health",
+  ENEMIES_LABEL: "Foes",
+  EXIT_LOCKED_LABEL: "Door sealed",
+  EXIT_OPEN_LABEL: "Door open",
+  EXIT_OPEN_MESSAGE: "The ward breaks. Find the door.",
+  PAUSED_TEXT: "Paused",
+  PAUSED_PROMPT: "Press Esc to resume",
+  LEVEL_COMPLETE_TEXT: "Chamber cleared",
+  WIN_SCREEN_TEXT: "The bell rings again. Ashwick is safe.",
+  TIME_LABEL: "Time",
+  WIN_SCREEN_PROMPT: "Press Enter to return to the title",
+  LOSE_SCREEN_TEXT: "You have fallen",
+  LOSE_SCREEN_PROMPT: "Press R to retry this chamber or Enter for the title"
+};
+
+/* =====================================================================
+ * LEVELS: ASCII maps copied exactly from design_doc.md section 5.
+ * Legend: # wall, . floor, P player start, E exit, S Slime, A Archer,
+ * B Brute, H health potion.
+ * ===================================================================== */
+const LEVELS = [
+  [ // Level 1: 3 Slimes, 1 Archer (110 HP), 1 potion, exit (18,13)
+    "#########################",
+    "#P......#...............#",
+    "#.......#.......S.......#",
+    "#.......#...............#",
+    "#.......#####.....#######",
+    "#...........#.....#.....#",
+    "#...S.......#.....#..H..#",
+    "#...........#.....#.....#",
+    "#####...#####.....#.....#",
+    "#...............A.......#",
+    "#.......................#",
+    "#...#########...#####...#",
+    "#...#.......#...#...#...#",
+    "#...#...S...#...#.E.#...#",
+    "#...#...........#...#...#",
+    "#...#.......#...........#",
+    "#########################"
+  ],
+  [ // Level 2: 5 Slimes, 2 Archers (190 HP), 1 potion, exit (20,14)
+    "#########################",
+    "#P..#...........#.......#",
+    "#...#...S.......#...A...#",
+    "#...#...........#.......#",
+    "#...#####...#####...#####",
+    "#.......................#",
+    "#...S...........S.......#",
+    "#####...#####...#####...#",
+    "#...#...#...#...#...#...#",
+    "#.A.#...#.H.#...#.S.#...#",
+    "#...........#...........#",
+    "#...#####...#####...#####",
+    "#.......................#",
+    "#.......S.........#####.#",
+    "#####.........#...#.E.#.#",
+    "#.............#.....#...#",
+    "#########################"
+  ],
+  [ // Level 3: 4 Slimes, 3 Archers, 2 Brutes (340 HP), 2 potions, exit (21,14)
+    "#########################",
+    "#P......#.......#.......#",
+    "#.......#...A...#...S...#",
+    "#...H...#.......#.......#",
+    "#####...####.####...#####",
+    "#.......................#",
+    "#...S.......B.......A...#",
+    "#.......................#",
+    "###.#####.#####.#####.###",
+    "#.......#.......#.......#",
+    "#...A...#...S...#...H...#",
+    "#.......#.......#.......#",
+    "####.######.######.######",
+    "#.......................#",
+    "#..S........B........E..#",
+    "#.......................#",
+    "#########################"
+  ]
+];
+
+/* =====================================================================
+ * Canvas setup
+ * ===================================================================== */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const T = CONFIG.tileSize;
+
+/* =====================================================================
+ * Game state
+ * ===================================================================== */
+// screen: "title" | "intro" | "play" | "complete" | "win" | "lose"
+const game = {
+  screen: "title",
+  levelIndex: 0,
+  playTimeMs: 0,
+  paused: false,
+  completeTimerMs: 0,
+  level: null          // current level runtime data (see loadLevel)
+};
+
+/* ---------------- Input ---------------- */
+const KEY_DIR = {
+  KeyW: "up", ArrowUp: "up",
+  KeyS: "down", ArrowDown: "down",
+  KeyA: "left", ArrowLeft: "left",
+  KeyD: "right", ArrowRight: "right"
+};
+const DIR_VEC = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+const heldKeys = new Set();
+let dirOrder = [];     // held directions, oldest first; last = most recent (facing)
+
+function dirHeld(dir) {
+  for (const code of heldKeys) if (KEY_DIR[code] === dir) return true;
+  return false;
+}
+
+window.addEventListener("keydown", (e) => {
+  const code = e.code;
+  if (KEY_DIR[code] || code === "Space" || code === "Enter" || code === "Escape") e.preventDefault();
+  const wasHeld = heldKeys.has(code);
+  heldKeys.add(code);
+  if (KEY_DIR[code] && !wasHeld) {
+    const d = KEY_DIR[code];
+    dirOrder = dirOrder.filter((x) => x !== d);
+    dirOrder.push(d);
+  }
+  if (e.repeat) return;
+  onKeyPress(code);
+});
+
+window.addEventListener("keyup", (e) => {
+  heldKeys.delete(e.code);
+  const d = KEY_DIR[e.code];
+  if (d && !dirHeld(d)) dirOrder = dirOrder.filter((x) => x !== d);
+});
+
+window.addEventListener("blur", () => { heldKeys.clear(); dirOrder = []; });
+
+function onKeyPress(code) {
+  switch (game.screen) {
+    case "title":
+      if (code === "Enter") startNewGame();
+      break;
+    case "intro":
+      if (code === "Enter") { game.screen = "play"; game.paused = false; }
+      break;
+    case "play":
+      if (code === "Escape") game.paused = !game.paused;
+      break;
+    case "win":
+      if (code === "Enter") goToTitle();
+      break;
+    case "lose":
+      if (code === "KeyR") { loadLevel(game.levelIndex); game.screen = "play"; game.paused = false; }
+      else if (code === "Enter") goToTitle();
+      break;
+  }
+}
+
+/* ---------------- Flow ---------------- */
+function goToTitle() {
+  game.screen = "title";
+  game.levelIndex = 0;
+  game.playTimeMs = 0;     // all progress reset (assumption 4)
+  game.paused = false;
+  game.level = null;
+}
+
+function startNewGame() {
+  game.levelIndex = 0;
+  game.playTimeMs = 0;
+  loadLevel(0);
+  game.screen = "intro";
+}
+
+/* ---------------- Level loading ---------------- */
+function loadLevel(index) {
+  const map = LEVELS[index];
+  const walls = [];
+  const enemies = [];
+  const potions = [];
+  let player = null;
+  let exit = null;
+  for (let r = 0; r < CONFIG.rows; r++) {
+    walls.push([]);
+    for (let c = 0; c < CONFIG.cols; c++) {
+      const ch = map[r][c];
+      walls[r].push(ch === "#");
+      const cx = c * T + T / 2;
+      const cy = r * T + T / 2;
+      if (ch === "P") player = makePlayer(cx, cy);
+      else if (ch === "E") exit = { col: c, row: r };
+      else if (ch === "H") potions.push({ x: cx, y: cy });
+      else if (ch === "S" || ch === "A" || ch === "B") enemies.push(makeEnemy(ch, cx, cy));
+    }
+  }
+  game.level = {
+    index: index,
+    walls: walls,
+    enemies: enemies,
+    potions: potions,
+    projectiles: [],
+    player: player,
+    exit: exit,
+    exitOpen: false,
+    exitMsgMs: 0
+  };
+}
+
+function makePlayer(x, y) {
+  return {
+    x: x, y: y,
+    size: CONFIG.player.size,
+    hp: CONFIG.player.startHp,
+    facing: "right",          // facing starts as right each level
+    cooldownMs: 0,            // time until the next swing is allowed
+    attackActiveMs: 0,        // > 0 while the attack hitbox is live
+    attackHitSet: new Set(),  // enemies already hit this swing
+    invulnMs: 0
+  };
+}
+
+function makeEnemy(symbol, x, y) {
+  const base = { x: x, y: y, flashMs: 0, state: "idle" };
+  if (symbol === "S") {
+    const c = CONFIG.slime;
+    return Object.assign(base, { type: "slime", hp: c.hp, size: c.size, contactDamage: c.contactDamage });
+  }
+  if (symbol === "A") {
+    const c = CONFIG.archer;
+    return Object.assign(base, {
+      type: "archer", hp: c.hp, size: c.size, contactDamage: c.contactDamage,
+      fireTimerMs: c.firstShotDelayMs   // paused while idle (assumption 6)
+    });
+  }
+  const c = CONFIG.brute;
+  return Object.assign(base, {
+    type: "brute", hp: c.hp, size: c.size, contactDamage: c.contactDamage,
+    stateMs: 0, dirX: 0, dirY: 0
+  });
+}
+
+/* =====================================================================
+ * Collision helpers (map coordinates: y = 0 is the top of the map)
+ * ===================================================================== */
+function isWall(col, row) {
+  if (col < 0 || row < 0 || col >= CONFIG.cols || row >= CONFIG.rows) return true;
+  return game.level.walls[row][col];
+}
+
+// True if an axis-aligned square (center x,y, side size) overlaps any wall tile.
+function boxHitsWall(x, y, size) {
+  const h = size / 2;
+  const eps = 0.0001;
+  const c0 = Math.floor((x - h) / T), c1 = Math.floor((x + h - eps) / T);
+  const r0 = Math.floor((y - h) / T), r1 = Math.floor((y + h - eps) / T);
+  for (let r = r0; r <= r1; r++)
+    for (let c = c0; c <= c1; c++)
+      if (isWall(c, r)) return true;
+  return false;
+}
+
+// Move an entity with X and Y resolved separately so it slides along walls.
+// Returns { blockedX, blockedY }.
+function moveEntity(e, dx, dy) {
+  const h = e.size / 2;
+  let blockedX = false, blockedY = false;
+  if (dx !== 0) {
+    e.x += dx;
+    if (boxHitsWall(e.x, e.y, e.size)) {
+      blockedX = true;
+      if (dx > 0) {
+        const col = Math.floor((e.x + h) / T);
+        e.x = col * T - h;
+      } else {
+        const col = Math.floor((e.x - h) / T);
+        e.x = (col + 1) * T + h;
+      }
+    }
+  }
+  if (dy !== 0) {
+    e.y += dy;
+    if (boxHitsWall(e.x, e.y, e.size)) {
+      blockedY = true;
+      if (dy > 0) {
+        const row = Math.floor((e.y + h) / T);
+        e.y = row * T - h;
+      } else {
+        const row = Math.floor((e.y - h) / T);
+        e.y = (row + 1) * T + h;
+      }
+    }
+  }
+  return { blockedX: blockedX, blockedY: blockedY };
+}
+
+function boxesOverlap(ax, ay, asize, bx, by, bsize) {
+  return Math.abs(ax - bx) < (asize + bsize) / 2 && Math.abs(ay - by) < (asize + bsize) / 2;
+}
+
+// Circle (cx,cy,r) vs axis-aligned rect given by left/top/width/height.
+function circleRectOverlap(cx, cy, r, left, top, w, h) {
+  const nx = Math.max(left, Math.min(cx, left + w));
+  const ny = Math.max(top, Math.min(cy, top + h));
+  const dx = cx - nx, dy = cy - ny;
+  return dx * dx + dy * dy < r * r;
+}
+
+function circleHitsWall(cx, cy, r) {
+  const c0 = Math.floor((cx - r) / T), c1 = Math.floor((cx + r) / T);
+  const r0 = Math.floor((cy - r) / T), r1 = Math.floor((cy + r) / T);
+  for (let row = r0; row <= r1; row++)
+    for (let col = c0; col <= c1; col++)
+      if (isWall(col, row) && circleRectOverlap(cx, cy, r, col * T, row * T, T, T)) return true;
+  return false;
+}
+
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+/* =====================================================================
+ * Update (fixed timestep, dt in ms)
+ * ===================================================================== */
+function update(dt) {
+  if (game.screen === "play" && !game.paused) {
+    game.playTimeMs += dt;
+    updatePlay(dt);
+  } else if (game.screen === "complete") {
+    game.completeTimerMs -= dt;
+    if (game.completeTimerMs <= 0) {
+      if (game.levelIndex >= LEVELS.length - 1) {
+        game.screen = "win";
+      } else {
+        game.levelIndex++;
+        loadLevel(game.levelIndex);   // HP resets to 100 at the next level
+        game.screen = "intro";
+      }
+    }
+  }
+}
+
+function updatePlay(dt) {
+  const L = game.level;
+  const p = L.player;
+  const s = dt / 1000;
+
+  // ---- Timers
+  if (p.invulnMs > 0) p.invulnMs = Math.max(0, p.invulnMs - dt);
+  if (p.cooldownMs > 0) p.cooldownMs = Math.max(0, p.cooldownMs - dt);
+  if (L.exitMsgMs > 0) L.exitMsgMs = Math.max(0, L.exitMsgMs - dt);
+  for (const e of L.enemies) if (e.flashMs > 0) e.flashMs = Math.max(0, e.flashMs - dt);
+
+  // ---- Player movement and facing
+  let mx = 0, my = 0;
+  if (dirHeld("left")) mx -= 1;
+  if (dirHeld("right")) mx += 1;
+  if (dirHeld("up")) my -= 1;
+  if (dirHeld("down")) my += 1;
+  const len = Math.hypot(mx, my);
+  if (len > 0) {
+    moveEntity(p, (mx / len) * CONFIG.player.speed * s, (my / len) * CONFIG.player.speed * s);
+  }
+  if (dirOrder.length > 0) p.facing = dirOrder[dirOrder.length - 1];
+
+  // ---- Player attack (hold Space to swing again whenever the cooldown ends)
+  if (heldKeys.has("Space") && p.cooldownMs <= 0) {
+    p.cooldownMs = CONFIG.player.attackCooldownMs;
+    p.attackActiveMs = CONFIG.player.attackActiveMs;
+    p.attackHitSet = new Set();
+  }
+  if (p.attackActiveMs > 0) {
+    const box = attackBox(p);
+    for (const e of L.enemies) {
+      if (p.attackHitSet.has(e)) continue;
+      if (boxesOverlap(box.x, box.y, box.size, e.x, e.y, e.size)) {
+        p.attackHitSet.add(e);
+        damageEnemy(e, p);
+      }
+    }
+    p.attackActiveMs = Math.max(0, p.attackActiveMs - dt);
+  }
+  removeDeadEnemies();
+
+  // ---- Enemies
+  for (const e of L.enemies) {
+    if (e.type === "slime") updateSlime(e, p, s);
+    else if (e.type === "archer") updateArcher(e, p, s, dt);
+    else updateBrute(e, p, s, dt);
+  }
+
+  // ---- Projectiles
+  for (const pr of L.projectiles) {
+    pr.lifeMs -= dt;
+    pr.x += pr.vx * s;
+    pr.y += pr.vy * s;
+    if (pr.lifeMs <= 0 || circleHitsWall(pr.x, pr.y, CONFIG.archer.projectileRadius)) {
+      pr.dead = true;
+      continue;
+    }
+    const h = p.size / 2;
+    if (circleRectOverlap(pr.x, pr.y, CONFIG.archer.projectileRadius, p.x - h, p.y - h, p.size, p.size)) {
+      pr.dead = true;   // destroyed even if the player is invulnerable
+      if (p.invulnMs <= 0) damagePlayer(CONFIG.archer.projectileDamage);
+    }
+  }
+  L.projectiles = L.projectiles.filter((pr) => !pr.dead);
+  if (game.screen !== "play") return;   // player died
+
+  // ---- Contact damage
+  for (const e of L.enemies) {
+    if (p.invulnMs > 0) break;
+    if (boxesOverlap(p.x, p.y, p.size, e.x, e.y, e.size)) damagePlayer(e.contactDamage);
+  }
+  if (game.screen !== "play") return;
+
+  // ---- Potions (not picked up at full HP)
+  if (p.hp < CONFIG.player.maxHp) {
+    const h = p.size / 2;
+    for (const pot of L.potions) {
+      if (circleRectOverlap(pot.x, pot.y, CONFIG.potion.radius, p.x - h, p.y - h, p.size, p.size)) {
+        p.hp = Math.min(CONFIG.player.maxHp, p.hp + CONFIG.potion.heal);
+        pot.taken = true;
+        if (p.hp >= CONFIG.player.maxHp) break;
+      }
+    }
+    L.potions = L.potions.filter((pot) => !pot.taken);
+  }
+
+  // ---- Exit
+  if (L.exitOpen) {
+    const ex = L.exit.col * T, ey = L.exit.row * T;
+    if (p.x >= ex && p.x < ex + T && p.y >= ey && p.y < ey + T) {
+      game.screen = "complete";
+      game.completeTimerMs = CONFIG.levelCompleteMs;
+    }
+  }
+}
+
+// Attack hitbox: 36x36 square directly in front of the player in the facing direction.
+function attackBox(p) {
+  const a = CONFIG.player.attackSize;
+  const offset = p.size / 2 + a / 2;   // near edge touches the player's hitbox edge
+  const v = DIR_VEC[p.facing];
+  return { x: p.x + v[0] * offset, y: p.y + v[1] * offset, size: a };
+}
+
+function damageEnemy(e, p) {
+  e.hp -= CONFIG.player.attackDamage;
+  e.flashMs = CONFIG.enemyHitFlashMs;
+  if (e.hp <= 0) { e.dead = true; return; }
+  // Brutes are not knocked back during Windup or Charge.
+  if (e.type === "brute" && (e.state === "windup" || e.state === "charge")) return;
+  let dx = e.x - p.x, dy = e.y - p.y;
+  let d = Math.hypot(dx, dy);
+  if (d === 0) { dx = DIR_VEC[p.facing][0]; dy = DIR_VEC[p.facing][1]; d = 1; }
+  const ux = dx / d, uy = dy / d;
+  const steps = 4;
+  const stepPx = CONFIG.player.knockbackPx / steps;
+  for (let i = 0; i < steps; i++) moveEntity(e, ux * stepPx, uy * stepPx);
+}
+
+function removeDeadEnemies() {
+  const L = game.level;
+  const before = L.enemies.length;
+  L.enemies = L.enemies.filter((e) => !e.dead);
+  if (before > 0 && L.enemies.length === 0 && !L.exitOpen) {
+    L.exitOpen = true;
+    L.exitMsgMs = CONFIG.exit.openMessageMs;
+  }
+}
+
+function damagePlayer(amount) {
+  const p = game.level.player;
+  if (p.invulnMs > 0) return;
+  p.hp -= amount;
+  p.invulnMs = CONFIG.player.invulnMs;
+  if (p.hp <= 0) {
+    p.hp = 0;
+    game.screen = "lose";
+    game.paused = false;
+  }
+}
+
+function moveToward(e, target, speed, s, away) {
+  let dx = target.x - e.x, dy = target.y - e.y;
+  const d = Math.hypot(dx, dy);
+  if (d === 0) return { blockedX: false, blockedY: false };
+  const sign = away ? -1 : 1;
+  return moveEntity(e, sign * (dx / d) * speed * s, sign * (dy / d) * speed * s);
+}
+
+/* ---------------- Slime: melee chaser with 192/288 px hysteresis ---------------- */
+function updateSlime(e, p, s) {
+  const c = CONFIG.slime;
+  const d = dist(e, p);
+  if (e.state === "idle" && d <= c.detectRadius) e.state = "chase";
+  else if (e.state === "chase" && d > c.loseInterestRadius) e.state = "idle";   // stops where it is
+  if (e.state === "chase") moveToward(e, p, c.speed, s, false);
+}
+
+/* ---------------- Archer: ranged kiter ---------------- */
+function updateArcher(e, p, s, dt) {
+  const c = CONFIG.archer;
+  const d = dist(e, p);
+  e.state = d <= c.detectRadius ? "engaged" : "idle";
+  if (e.state !== "engaged") return;   // fire timer paused while idle
+  if (d < c.retreatRadius) moveToward(e, p, c.speed, s, true);
+  e.fireTimerMs -= dt;
+  if (e.fireTimerMs <= 0) {
+    e.fireTimerMs += c.fireIntervalMs;
+    // Aim at the player's current center.
+    let dx = p.x - e.x, dy = p.y - e.y;
+    const len = Math.hypot(dx, dy) || 1;
+    game.level.projectiles.push({
+      x: e.x, y: e.y,
+      vx: (dx / len) * c.projectileSpeed,
+      vy: (dy / len) * c.projectileSpeed,
+      lifeMs: c.projectileLifeMs
+    });
+  }
+}
+
+/* ---------------- Brute: Idle -> Walk -> Windup -> Charge -> Recovery ---------------- */
+function updateBrute(e, p, s, dt) {
+  const c = CONFIG.brute;
+  const d = dist(e, p);
+  switch (e.state) {
+    case "idle":
+      if (d <= c.detectRadius) { e.state = "walk"; updateBrute(e, p, s, dt); }
+      break;
+    case "walk":
+      if (d > c.detectRadius) { e.state = "idle"; break; }
+      if (d <= c.chargeTriggerRadius) { startWindup(e, p); break; }
+      moveToward(e, p, c.walkSpeed, s, false);
+      if (dist(e, p) <= c.chargeTriggerRadius) startWindup(e, p);
+      break;
+    case "windup":
+      e.stateMs += dt;
+      if (e.stateMs >= c.windupMs) { e.state = "charge"; e.stateMs = 0; }
+      break;
+    case "charge": {
+      e.stateMs += dt;
+      const r = moveEntity(e, e.dirX * c.chargeSpeed * s, e.dirY * c.chargeSpeed * s);
+      if (r.blockedX || r.blockedY || e.stateMs >= c.chargeMaxMs) { e.state = "recovery"; e.stateMs = 0; }
+      break;
+    }
+    case "recovery":
+      e.stateMs += dt;
+      if (e.stateMs >= c.recoveryMs) {
+        e.stateMs = 0;
+        e.state = d > c.detectRadius ? "idle" : "walk";
+      }
+      break;
+  }
+}
+
+function startWindup(e, p) {
+  e.state = "windup";
+  e.stateMs = 0;
+  let dx = p.x - e.x, dy = p.y - e.y;
+  const len = Math.hypot(dx, dy);
+  if (len === 0) { dx = 1; dy = 0; } else { dx /= len; dy /= len; }
+  e.dirX = dx; e.dirY = dy;   // charge direction locked at windup start
+}
+
+/* =====================================================================
+ * Rendering
+ * ===================================================================== */
+function setFont(px, bold) { ctx.font = (bold ? "bold " : "") + px + "px sans-serif"; }
+
+function textCentered(str, y, px, bold, color) {
+  setFont(px, bold);
+  ctx.fillStyle = color || CONFIG.ui.text;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "alphabetic";
+  ctx.fillText(str, CONFIG.canvasWidth / 2, y);
+}
+
+function wrapLines(str, maxWidth) {
+  const words = str.split(" ");
+  const lines = [];
+  let line = "";
+  for (const w of words) {
+    const test = line ? line + " " + w : w;
+    if (line && ctx.measureText(test).width > maxWidth) { lines.push(line); line = w; }
+    else line = test;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+function wrappedCentered(str, y, px, bold, color, maxWidth, lineHeight, maxLines) {
+  setFont(px, bold);
+  let lines = wrapLines(str, maxWidth);
+  if (maxLines) lines = lines.slice(0, maxLines);
+  lines.forEach((ln, i) => textCentered(ln, y + i * lineHeight, px, bold, color));
+}
+
+function formatTime(ms) {
+  const total = Math.floor(ms / 1000);
+  const m = Math.floor(total / 60);
+  const sec = total % 60;
+  return m + ":" + (sec < 10 ? "0" : "") + sec;
+}
+
+function render(nowMs) {
+  ctx.fillStyle = CONFIG.ui.background;
+  ctx.fillRect(0, 0, CONFIG.canvasWidth, CONFIG.canvasHeight);
+  const u = CONFIG.ui;
+  switch (game.screen) {
+    case "title": {
+      textCentered(TEXT.GAME_TITLE, 220, 48, true);
+      textCentered(TEXT.TITLE_SUBTITLE, 270, 20, false);
+      if (Math.floor(nowMs / u.titleBlinkMs) % 2 === 0) textCentered(TEXT.TITLE_START_PROMPT, 380, 20, false);
+      textCentered(TEXT.CONTROLS_HINT_TEXT, 560, 14, false, u.dimText);
+      break;
+    }
+    case "intro": {
+      textCentered(TEXT.LEVEL_LABEL + " " + (game.levelIndex + 1), 200, 32, true);
+      wrappedCentered(TEXT.LEVEL_INTRO_TEXT[game.levelIndex], 260, 18, false, u.text,
+        u.introWrapWidth, u.introLineHeight, u.introMaxLines);
+      textCentered(TEXT.CONTINUE_PROMPT, 520, 16, false, u.dimText);
+      break;
+    }
+    case "play":
+    case "complete": {
+      drawLevel();
+      drawHud();
+      if (game.level.exitOpen && game.level.exitMsgMs > 0) {
+        textCentered(TEXT.EXIT_OPEN_MESSAGE, u.exitMsgY, 20, true, u.exitMsgColor);
+      }
+      if (game.screen === "complete") {
+        ctx.fillStyle = u.overlay;
+        ctx.fillRect(0, CONFIG.mapOffsetY, CONFIG.canvasWidth, CONFIG.canvasHeight - CONFIG.mapOffsetY);
+        textCentered(TEXT.LEVEL_COMPLETE_TEXT, 300, 36, true, u.completeColor);
+      } else if (game.paused) {
+        ctx.fillStyle = u.overlay;
+        ctx.fillRect(0, 0, CONFIG.canvasWidth, CONFIG.canvasHeight);
+        textCentered(TEXT.PAUSED_TEXT, 280, 36, true);
+        textCentered(TEXT.PAUSED_PROMPT, 330, 16, false);
+      }
+      break;
+    }
+    case "win": {
+      wrappedCentered(TEXT.WIN_SCREEN_TEXT, 220, 40, true, u.winColor, u.winWrapWidth, u.winLineHeight);
+      textCentered(TEXT.TIME_LABEL + " " + formatTime(game.playTimeMs), 320, 20, false);
+      textCentered(TEXT.WIN_SCREEN_PROMPT, 480, 18, false, u.dimText);
+      break;
+    }
+    case "lose": {
+      textCentered(TEXT.LOSE_SCREEN_TEXT, 240, 40, true, u.loseColor);
+      textCentered(TEXT.LOSE_SCREEN_PROMPT, 400, 18, false, u.dimText);
+      break;
+    }
+  }
+}
+
+function drawLevel() {
+  const L = game.level;
+  const oy = CONFIG.mapOffsetY;
+
+  // Tiles
+  for (let r = 0; r < CONFIG.rows; r++)
+    for (let c = 0; c < CONFIG.cols; c++) {
+      ctx.fillStyle = L.walls[r][c] ? CONFIG.wallColor : CONFIG.floorColor;
+      ctx.fillRect(c * T, oy + r * T, T, T);
+    }
+
+  // Exit
+  const ex = L.exit.col * T, ey = oy + L.exit.row * T;
+  if (L.exitOpen) {
+    ctx.fillStyle = CONFIG.exit.openColor;
+    ctx.fillRect(ex, ey, T, T);
+  } else {
+    ctx.fillStyle = CONFIG.exit.lockedColor;
+    ctx.fillRect(ex, ey, T, T);
+    const inner = CONFIG.exit.lockedInnerSize;
+    ctx.fillStyle = CONFIG.exit.lockedInnerColor;
+    ctx.fillRect(ex + (T - inner) / 2, ey + (T - inner) / 2, inner, inner);
+  }
+
+  // Potions
+  ctx.fillStyle = CONFIG.potion.color;
+  for (const pot of L.potions) {
+    ctx.beginPath();
+    ctx.arc(pot.x, oy + pot.y, CONFIG.potion.radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Enemies
+  const p = L.player;
+  for (const e of L.enemies) {
+    const h = e.size / 2;
+    const flashing = e.flashMs > 0;
+    if (e.type === "archer") {
+      const ang = Math.atan2(p.y - e.y, p.x - e.x);
+      const r = h;   // fits the 22 x 22 box
+      ctx.fillStyle = flashing ? "#ffffff" : CONFIG.archer.color;
+      ctx.beginPath();
+      ctx.moveTo(e.x + Math.cos(ang) * r, oy + e.y + Math.sin(ang) * r);
+      ctx.lineTo(e.x + Math.cos(ang + 2.4) * r, oy + e.y + Math.sin(ang + 2.4) * r);
+      ctx.lineTo(e.x + Math.cos(ang - 2.4) * r, oy + e.y + Math.sin(ang - 2.4) * r);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      let color = e.type === "slime" ? CONFIG.slime.color : CONFIG.brute.color;
+      if (e.type === "brute" && e.state === "windup" &&
+          Math.floor(e.stateMs / CONFIG.brute.windupFlashMs) % 2 === 0) color = CONFIG.brute.windupColor;
+      if (flashing) color = "#ffffff";
+      ctx.fillStyle = color;
+      ctx.fillRect(e.x - h, oy + e.y - h, e.size, e.size);
+    }
+  }
+
+  // Projectiles
+  ctx.fillStyle = CONFIG.archer.projectileColor;
+  for (const pr of L.projectiles) {
+    ctx.beginPath();
+    ctx.arc(pr.x, oy + pr.y, CONFIG.archer.projectileRadius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Player (hidden on alternate 100 ms intervals while invulnerable)
+  let visible = true;
+  if (p.invulnMs > 0) {
+    const elapsed = CONFIG.player.invulnMs - p.invulnMs;
+    visible = Math.floor(elapsed / CONFIG.player.invulnFlashMs) % 2 === 0;
+  }
+  if (visible) {
+    const h = p.size / 2;
+    ctx.fillStyle = CONFIG.player.color;
+    ctx.fillRect(p.x - h, oy + p.y - h, p.size, p.size);
+    const m = CONFIG.player.facingMarkSize;
+    const v = DIR_VEC[p.facing];
+    const mx = p.x + v[0] * (h - m / 2) - m / 2;
+    const my = p.y + v[1] * (h - m / 2) - m / 2;
+    ctx.fillStyle = CONFIG.player.facingMarkColor;
+    ctx.fillRect(mx, oy + my, m, m);
+  }
+
+  // Attack hitbox while active
+  if (p.attackActiveMs > 0) {
+    const b = attackBox(p);
+    ctx.fillStyle = CONFIG.player.attackColor;
+    ctx.fillRect(b.x - b.size / 2, oy + b.y - b.size / 2, b.size, b.size);
+  }
+}
+
+function drawHud() {
+  const L = game.level;
+  const u = CONFIG.ui;
+  const bar = u.hpBar;
+  ctx.fillStyle = u.hudBackground;
+  ctx.fillRect(0, 0, CONFIG.canvasWidth, CONFIG.hudHeight);
+
+  // [HP LABEL] above the bar (assumption 3)
+  setFont(u.hpLabelFontPx, false);
+  ctx.fillStyle = u.text;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+  ctx.fillText(TEXT.HP_LABEL, bar.x, u.hpLabelY);
+
+  // Health bar
+  const hp = Math.max(0, L.player.hp);
+  ctx.fillStyle = bar.back;
+  ctx.fillRect(bar.x, bar.y, bar.w, bar.h);
+  ctx.fillStyle = bar.fill;
+  ctx.fillRect(bar.x, bar.y, bar.w * (hp / CONFIG.player.maxHp), bar.h);
+  ctx.strokeStyle = bar.border;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bar.x + 0.5, bar.y + 0.5, bar.w - 1, bar.h - 1);
+  setFont(14, false);
+  ctx.fillStyle = u.text;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(hp + "/" + CONFIG.player.maxHp, bar.x + bar.w / 2, bar.y + bar.h / 2 + 1);
+
+  // Level indicator and enemies remaining
+  ctx.textBaseline = "alphabetic";
+  ctx.textAlign = "left";
+  setFont(18, false);
+  ctx.fillText(TEXT.LEVEL_LABEL + " " + (L.index + 1) + "/" + LEVELS.length, u.levelX, u.levelY);
+  ctx.fillText(TEXT.ENEMIES_LABEL + " " + L.enemies.length, u.enemiesX, u.enemiesY);
+
+  // Exit status
+  ctx.textAlign = "right";
+  setFont(16, false);
+  ctx.fillStyle = L.exitOpen ? u.exitOpenColor : u.exitLockedColor;
+  ctx.fillText(L.exitOpen ? TEXT.EXIT_OPEN_LABEL : TEXT.EXIT_LOCKED_LABEL, u.exitStatusX, u.exitStatusY);
+}
+
+/* =====================================================================
+ * Main loop (fixed timestep)
+ * ===================================================================== */
+let lastTime = null;
+let accumulator = 0;
+function frame(now) {
+  if (lastTime === null) lastTime = now;
+  accumulator += Math.min(now - lastTime, CONFIG.maxFrameCatchUpMs);
+  lastTime = now;
+  while (accumulator >= CONFIG.timestepMs) {
+    update(CONFIG.timestepMs);
+    accumulator -= CONFIG.timestepMs;
+  }
+  render(now);
+  requestAnimationFrame(frame);
+}
+canvas.focus();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
