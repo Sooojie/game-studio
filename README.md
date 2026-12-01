@@ -14,9 +14,9 @@ You are the boss. You only talk to the Producer.
 |------------|--------------|
 | Producer   | Claude Code  |
 | Programmer | Claude Code  |
-| Designer   | Gemini CLI   |
-| Writer     | Gemini CLI   |
-| QA         | Gemini CLI   |
+| Designer   | Claude Code  |
+| Writer     | Claude Code  |
+| QA         | Claude Code  |
 
 ## Setup in Herdr
 1. Open this folder as a space in Herdr.
